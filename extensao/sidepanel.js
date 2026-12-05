@@ -2302,11 +2302,11 @@ function iniciarPainel() {
       const perfilItem = obterPerfilContexto(fluxoItem, subgrupoItem);
       const prevFinal = { ...respostasPreviasAtuais, ...(p.perguntas_previas || {}) };
       const valorItem = p.valor || obterValorEfetivo(p);
-      const vencimentoItem = vencimentoMesmoDiaCalc || prevFinal.vencimento || p.vencimento || calcularVencimento48hUteis(p.data_emissao);
-      const mesRefItem = p.mes_referencia || derivarMesReferenciaBr(p.data_emissao, vencimentoItem);
       const tipoDocItem = obterTipoDocumentoSelecionado({ ...p, fluxo: fluxoItem, subgrupo: subgrupoItem }, subgrupoItem);
       const mesmoDia = fluxoExigeVencimentoMesmoDia(fluxoItem, subgrupoItem, tipoDocItem);
       const vencimentoMesmoDiaCalc = mesmoDia ? obterDataHojeBr() : null;
+      const vencimentoItem = vencimentoMesmoDiaCalc || prevFinal.vencimento || p.vencimento || calcularVencimento48hUteis(p.data_emissao);
+      const mesRefItem = p.mes_referencia || derivarMesReferenciaBr(p.data_emissao, vencimentoItem);
 
       return {
         ...p,
