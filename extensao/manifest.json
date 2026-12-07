@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Automacao Lancamentos Nuvem",
+  "version": "2.1",
+  "update_url": "https://raw.githubusercontent.com/EDUARDOTEMOTEO/Lan-amentos/main/updates.xml",
+  "description": "Triagem e lancamento automatico de processos em segundo plano.",
+  "permissions": ["sidePanel", "activeTab", "scripting", "storage", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Abrir Painel de Lancamentos"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}
