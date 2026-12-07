@@ -739,7 +739,6 @@ function sugerirTipoDocumentoPortal(proc, subgrupo) {
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
 
-  // Se a lista deste fluxo usa tipos padrao (NFS-E, NF-E, BOLETO, CONTRATO, etc.)
   if (listaPermitida.includes("NOTA FISCAL DE SERVIÇO (NFS-E)") || listaPermitida.includes("NOTA FISCAL (NF-E)")) {
     if (
       temNfe &&
@@ -1180,15 +1179,33 @@ function fileParaBase64(file) {
   });
 }
 
-function prepararImagemParaOcr(dataUrl, modo = "padrao") {
+function aplicarBinarizacaoCanvas(ctx, width, height, limiar = 175) {
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const data = imgData.data;
+  for (let i = 0; i < data.length; i += 4) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    const v = lum >= limiar ? 255 : 0;
+    data[i] = v;
+    data[i + 1] = v;
+    data[i + 2] = v;
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+function prepararImagemParaOcr(dataUrl, modo = "padrao", rotacaoDeg = 0) {
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
       try {
-        const maxDim = modo === "alto_contraste" ? 1800 : 1550;
-        const escala = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
-        const w = Math.max(1, Math.round(img.width * escala));
-        const h = Math.max(1, Math.round(img.height * escala));
+        const ang = ((rotacaoDeg % 360) + 360) % 360;
+        const trocaEixos = ang === 90 || ang === 270;
+        const srcW = trocaEixos ? (img.height || 1) : (img.width || 1);
+        const srcH = trocaEixos ? (img.width || 1) : (img.height || 1);
+
+        const maxDim = modo === "binarizado" ? 2000 : modo === "alto_contraste" ? 1850 : 1650;
+        const escala = Math.min(1.6, maxDim / Math.max(srcW, srcH));
+        const w = Math.max(1, Math.round(srcW * escala));
+        const h = Math.max(1, Math.round(srcH * escala));
 
         const canvas = document.createElement("canvas");
         canvas.width = w;
@@ -1197,15 +1214,28 @@ function prepararImagemParaOcr(dataUrl, modo = "padrao") {
         ctx.fillStyle = "#ffffff";
         ctx.fillRect(0, 0, w, h);
 
-        if (modo === "alto_contraste") {
-          ctx.filter = "grayscale(100%) contrast(155%) brightness(94%)";
+        if (modo === "binarizado") {
+          ctx.filter = "grayscale(100%) contrast(185%) brightness(105%)";
+        } else if (modo === "alto_contraste") {
+          ctx.filter = "grayscale(100%) contrast(160%) brightness(95%)";
         } else {
-          ctx.filter = "grayscale(100%) contrast(120%) brightness(98%)";
+          ctx.filter = "grayscale(100%) contrast(125%) brightness(100%)";
         }
 
-        ctx.drawImage(img, 0, 0, w, h);
+        ctx.save();
+        ctx.translate(w / 2, h / 2);
+        ctx.rotate((ang * Math.PI) / 180);
+        const drawW = trocaEixos ? h : w;
+        const drawH = trocaEixos ? w : h;
+        ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+        ctx.restore();
 
-        let qualidade = 0.84;
+        if (modo === "binarizado") {
+          ctx.filter = "none";
+          aplicarBinarizacaoCanvas(ctx, w, h, 172);
+        }
+
+        let qualidade = 0.85;
         let out = canvas.toDataURL("image/jpeg", qualidade);
         while (out.length > MAX_BASE64_OCR_BYTES && qualidade > 0.35) {
           qualidade -= 0.08;
@@ -1219,6 +1249,16 @@ function prepararImagemParaOcr(dataUrl, modo = "padrao") {
     img.onerror = () => resolve(dataUrl.length <= MAX_BASE64_OCR_BYTES ? dataUrl : "");
     img.src = dataUrl;
   });
+}
+
+function leituraPareceIncompletaParaDoc(texto) {
+  const t = String(texto || "").trim();
+  if (t.length < 25) return true;
+  const temCnpjOuCpf = /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}|\d{3}\.\d{3}\.\d{3}-\d{2}|\b\d{14}\b/.test(t);
+  const temValor = /\d{1,3}(?:[\.,]\d{3})*[\.,]\d{2}|r\$/i.test(t);
+  const temData = /\b\d{2}[\/\-]\d{2}[\/\-]\d{4}\b/.test(t);
+  const temLinha = /\d{5}[\.\s]?\d{5}[\s]?\d{5}/.test(t);
+  return !(temCnpjOuCpf || temValor || temData || temLinha);
 }
 
 function obterApiKeyOcr() {
@@ -1276,17 +1316,29 @@ async function extrairTextoImagemOCR(base64, mime, nomeArquivo) {
   addLog(`Extraindo dados de "${nomeArquivo}" via OCR...`);
 
   let ultimoErro = "";
+  let melhorTexto = "";
+
   const tentativas = [
-    { modo: "padrao", engine: "2", pausa: 0 },
-    { modo: "alto_contraste", engine: "1", pausa: 1500 }
+    { modo: "padrao", rotacao: 0, engine: "2", pausa: 0 },
+    { modo: "alto_contraste", rotacao: 0, engine: "1", pausa: 1200 },
+    { modo: "binarizado", rotacao: 0, engine: "2", pausa: 1200 },
+    { modo: "alto_contraste", rotacao: 90, engine: "2", pausa: 1200 },
+    { modo: "alto_contraste", rotacao: 270, engine: "2", pausa: 1200 }
   ];
 
-  for (const t of tentativas) {
+  for (let idx = 0; idx < tentativas.length; idx++) {
+    const t = tentativas[idx];
+    if (idx > 0 && !leituraPareceIncompletaParaDoc(melhorTexto)) {
+      break;
+    }
     if (t.pausa > 0) await dormir(t.pausa);
     try {
-      const imgPreparada = await prepararImagemParaOcr(originalDataUrl, t.modo);
+      const imgPreparada = await prepararImagemParaOcr(originalDataUrl, t.modo, t.rotacao);
       const texto = await consultarOcrSpace(imgPreparada, t.engine);
-      if (texto) {
+      if (texto && texto.length > melhorTexto.length) {
+        melhorTexto = texto;
+      }
+      if (texto && !leituraPareceIncompletaParaDoc(texto)) {
         addLog(`OCR concluido para "${nomeArquivo}" (${texto.length} caracteres).`);
         return texto;
       }
@@ -1298,6 +1350,11 @@ async function extrairTextoImagemOCR(base64, mime, nomeArquivo) {
     }
   }
 
+  if (melhorTexto) {
+    addLog(`OCR concluido com leitura parcial em "${nomeArquivo}" (${melhorTexto.length} caracteres).`);
+    return melhorTexto;
+  }
+
   if (ultimoErro) {
     addLog(`Leitura OCR limitada em "${nomeArquivo}". Confira ou preencha os campos na fila.`);
   } else {
@@ -1307,7 +1364,54 @@ async function extrairTextoImagemOCR(base64, mime, nomeArquivo) {
   return "";
 }
 
-async function extrairTextoPdfViaOCR(base64, nomeArquivo) {
+async function renderizarPdfPaginasParaOcr(arrayBuffer, nomeArquivo) {
+  const pdfjs = window.pdfjsLib;
+  if (!pdfjs || typeof pdfjs.getDocument !== "function") return "";
+
+  try {
+    const loadingTask = pdfjs.getDocument({ data: arrayBuffer });
+    const pdfDoc = await loadingTask.promise;
+    const totalPaginas = Math.min(pdfDoc.numPages || 0, 3);
+    let acumulado = "";
+
+    for (let p = 1; p <= totalPaginas; p++) {
+      const page = await pdfDoc.getPage(p);
+      const viewport = page.getViewport({ scale: 1.75 });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext("2d");
+      await page.render({ canvasContext: ctx, viewport }).promise;
+
+      let qualidade = 0.82;
+      let dataUrl = canvas.toDataURL("image/jpeg", qualidade);
+      while (dataUrl.length > MAX_BASE64_OCR_BYTES && qualidade > 0.35) {
+        qualidade -= 0.1;
+        dataUrl = canvas.toDataURL("image/jpeg", qualidade);
+      }
+
+      if (dataUrl.length <= MAX_BASE64_OCR_BYTES) {
+        if (acumulado) await dormir(1100);
+        const txtPag = await consultarOcrSpace(dataUrl, "2");
+        if (txtPag) acumulado += `\n${txtPag}`;
+      }
+    }
+
+    if (acumulado.trim()) {
+      addLog(`OCR por pagina de PDF concluido para "${nomeArquivo}".`);
+    }
+    return acumulado.trim();
+  } catch (_) {
+    return "";
+  }
+}
+
+async function extrairTextoPdfViaOCR(base64, nomeArquivo, arrayBuffer = null) {
+  if (arrayBuffer) {
+    const txtPaginas = await renderizarPdfPaginasParaOcr(arrayBuffer, nomeArquivo);
+    if (txtPaginas) return txtPaginas;
+  }
+
   if (!base64 || base64.length > MAX_BASE64_OCR_BYTES) {
     addLog(`PDF "${nomeArquivo}" escaneado excede 900KB para OCR.`);
     return "";
@@ -1529,19 +1633,29 @@ function preencherCamposPorTextoExtraido(baseInfo, texto, fileName) {
     baseInfo.cnpj_emit = "02558157013574";
   }
 
-  const cnpjsFormatados = txtNorm.match(/[0-9OoIl]{2}\s*\.\s*[0-9OoIl]{3}\s*\.\s*[0-9OoIl]{3}\s*\/\s*[0-9OoIl]{4}\s*-\s*[0-9OoIl]{2}/g) || [];
+  const cnpjsFormatados = txtNorm.match(/[0-9OoIlBb]{2}\s*\.\s*[0-9OoIlBb]{3}\s*\.\s*[0-9OoIlBb]{3}\s*\/\s*[0-9OoIlBb]{4}\s*-\s*[0-9OoIlBb]{2}/g) || [];
   for (const c of cnpjsFormatados) {
     const limpo = sanitizarDigitosOcr(c);
-    if (limpo.length === 14 && !CNPJS_PROPRIOS.includes(limpo)) {
+    if (limpo.length === 14 && !CNPJS_PROPRIOS.includes(limpo) && validarDigitosCnpj(limpo)) {
       baseInfo.cnpj_emit = limpo;
       break;
     }
   }
 
   if (!baseInfo.cnpj_emit) {
+    for (const c of cnpjsFormatados) {
+      const limpo = sanitizarDigitosOcr(c);
+      if (limpo.length === 14 && !CNPJS_PROPRIOS.includes(limpo)) {
+        baseInfo.cnpj_emit = limpo;
+        break;
+      }
+    }
+  }
+
+  if (!baseInfo.cnpj_emit) {
     const cnpjsSoltos = txtNorm.match(/\b\d{14}\b/g) || [];
     for (const c of cnpjsSoltos) {
-      if (!CNPJS_PROPRIOS.includes(c) && !/^202\d{11}$/.test(c)) {
+      if (!CNPJS_PROPRIOS.includes(c) && !/^202\d{11}$/.test(c) && validarDigitosCnpj(c)) {
         baseInfo.cnpj_emit = c;
         break;
       }
@@ -1596,11 +1710,11 @@ function preencherCamposPorTextoExtraido(baseInfo, texto, fileName) {
   }
 
   const todasBarras = [
-    ...Array.from(txtNorm.matchAll(/\d{5}[\.\s]?\d{5}[\s]?\d{5}[\.\s]?\d{6}[\s]?\d{5}[\.\s]?\d{6}[\s]?\d[\s]?\d{14}/g)).map((m) =>
-      m[0].replace(/\D/g, "")
+    ...Array.from(txtNorm.matchAll(/(?:[0-9OoIlBb][\.\s]?){5}(?:[0-9OoIlBb][\.\s]?){5}(?:[0-9OoIlBb][\.\s]?){5}(?:[0-9OoIlBb][\.\s]?){6}(?:[0-9OoIlBb][\.\s]?){5}(?:[0-9OoIlBb][\.\s]?){6}[0-9OoIlBb][\.\s]?(?:[0-9OoIlBb][\.\s]?){14}/g)).map((m) =>
+      sanitizarDigitosOcr(m[0])
     ),
     ...Array.from(txtNorm.matchAll(/\b8\d{10,11}[\s\.\-]?\d{11,12}[\s\.\-]?\d{11,12}[\s\.\-]?\d{11,12}\b/g)).map((m) =>
-      m[0].replace(/\D/g, "")
+      sanitizarDigitosOcr(m[0])
     )
   ];
   const barrasUnicas = Array.from(new Set(todasBarras.filter((b) => b.length === 47 || b.length === 48)));
@@ -1703,7 +1817,7 @@ function preencherCamposPorTextoExtraido(baseInfo, texto, fileName) {
 async function extrairDadosArquivo(file) {
   const b64 = await fileParaBase64(file);
   const ext = file.name.split(".").pop().toLowerCase();
-  const isImg = ["jpg", "jpeg", "png", "webp"].includes(ext);
+  const isImg = ["jpg", "jpeg", "png", "webp", "bmp"].includes(ext);
 
   const baseInfo = {
     id: crypto.randomUUID(),
@@ -1778,7 +1892,7 @@ async function extrairDadosArquivo(file) {
     const buffer = await file.arrayBuffer();
     let textoPdf = await extrairTextoPdfNativo(buffer);
     if (!textoPdfEhLegivel(textoPdf)) {
-      const textoOcrPdf = await extrairTextoPdfViaOCR(b64, file.name);
+      const textoOcrPdf = await extrairTextoPdfViaOCR(b64, file.name, buffer);
       if (textoOcrPdf) textoPdf = textoOcrPdf;
     }
     baseInfo.textoBruto = textoPdf;
